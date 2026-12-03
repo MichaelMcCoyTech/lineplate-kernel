@@ -6,6 +6,7 @@
 #include <BRepLib_ToolTriangulatedShape.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepTools.hxx>
+#include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
 #include <NCollection_IndexedMap.hxx>
@@ -16,6 +17,7 @@
 #include <TopLoc_Location.hxx>
 #include <TopTools_ShapeMapHasher.hxx>
 #include <TopoDS.hxx>
+#include <TopoDS_Compound.hxx>
 #include <TopoDS_Face.hxx>
 
 #include <cmath>
@@ -87,10 +89,30 @@ bool bboxOf(const TopoDS_Shape& s, bool optimal, Box3& out) {
 
 static double round9(double x) { return std::round(x * 1e9) / 1e9; }
 
+// BRepMesh holds its data model (about 95 KB a face in the WASM build, whatever the deflection)
+// until the call returns, so one call on a shape of 45,537 faces needed more than wasm32's 4 GB
+// and trapped (a CATIA part, 2 Dec 2026). A shape with more faces than this is meshed in batches
+// of faces, one call each: an edge meshed in an earlier batch is reused by the next (its polygon
+// on the neighbour's triangulation), so the mesh stays watertight. Shapes up to this size are
+// meshed in one call, as before, and their meshes are unchanged.
+constexpr int kMeshBatchFaces = 5000;
+
 void ensureMesh(ShapeRec& rec, double lin, double ang) {
   if (rec.meshed && rec.meshLin == round9(lin) && rec.meshAng == round9(ang)) return;
   BRepTools::Clean(rec.shape);
-  BRepMesh_IncrementalMesh(rec.shape, lin, false, ang, true);
+  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> faces;
+  TopExp::MapShapes(rec.shape, TopAbs_FACE, faces);
+  if (faces.Extent() <= kMeshBatchFaces) {
+    BRepMesh_IncrementalMesh(rec.shape, lin, false, ang, true);
+  } else {
+    BRep_Builder b;
+    for (int first = 1; first <= faces.Extent(); first += kMeshBatchFaces) {
+      TopoDS_Compound batch;
+      b.MakeCompound(batch);
+      for (int i = first; i < first + kMeshBatchFaces && i <= faces.Extent(); ++i) b.Add(batch, faces.FindKey(i));
+      BRepMesh_IncrementalMesh(batch, lin, false, ang, true);
+    }
+  }
   rec.meshed = true;
   rec.meshLin = round9(lin);
   rec.meshAng = round9(ang);
