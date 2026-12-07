@@ -4,7 +4,7 @@
 //
 // This file only dispatches. The handlers implement protocol v1 with the behaviour of
 // the reference kernel (kernel/reference/refkernel.py), one file each:
-//   import.cpp   "import"   STEP/BRep -> assembly tree + shape info
+//   import.cpp   "import"   STEP/BRep -> assembly tree + shape info; "shapeProps" (deferred measurements)
 //   mesh.cpp     "mesh"     BRepMesh triangulations
 //   hlr.cpp      "hlr"      exact or polygonal hidden-line removal -> Curve2D (curves.cpp)
 //   spatial.cpp  "clearance", "sweep"
@@ -55,6 +55,7 @@ std::string dispatch(const json::Value& req, const uint8_t* bytes, size_t len, j
   const json::Value* t = req.get("type");
   type = t && t->kind == json::Value::Kind::String ? t->s : "?";
   if (type == "import") return doImport(req, bytes, len, timing);
+  if (type == "shapeProps") return doShapeProps(req, timing);
   if (type == "mesh") return doMesh(req, timing);
   if (type == "hlr") return doHlr(req, timing);
   if (type == "clearance") return doClearance(req, timing);

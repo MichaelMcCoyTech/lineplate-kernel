@@ -284,42 +284,58 @@ void computeAllProps(ImportCtx& ctx, int threads) {
 #endif
 }
 
+/// The warnings the import gives for one shape once it is measured, in this order.
+void shapeWarnings(const std::string& sid, const Pending& q, std::vector<std::string>& out) {
+  if (!q.bboxOk) out.push_back("shape " + sid + " (" + q.name + ") is empty");
+  if (!q.solid && q.faces > 0)
+    out.push_back("shape " + sid + " (" + q.name + ") has faces but no solid; volume reported as 0");
+  else if (q.faces == 0)
+    out.push_back("shape " + sid + " (" + q.name +
+                  ") has no faces (wireframe or empty); hlr and sweep obstacles skip it, clearance and "
+                  "sweep-as-moving reject it");
+}
+
+/// ShapeInfo's measured fields, from bbox to centroid, in ShapeInfo's key order.
+void writeMeasured(json::Writer& w, const Pending& q) {
+  const Box3& bb = q.bb;
+  const Props& p = q.p;
+  w.key("bbox").beginObject();
+  w.key("min").beginArray().num(bb.lo[0]).num(bb.lo[1]).num(bb.lo[2]).endArray();
+  w.key("max").beginArray().num(bb.hi[0]).num(bb.hi[1]).num(bb.hi[2]).endArray();
+  w.endObject();
+  w.key("faceCount").integer(q.faces);
+  w.key("edgeCount").integer(q.edges);
+  w.key("volume").num(p.volume);
+  w.key("area").num(p.area);
+  w.key("principalMoments").beginArray().num(p.moments[0]).num(p.moments[1]).num(p.moments[2]).endArray();
+  w.key("centroid").beginArray().num(p.centroid[0]).num(p.centroid[1]).num(p.centroid[2]).endArray();
+}
+
+double diagOf(const Box3& bb) {
+  return std::sqrt(std::pow(bb.hi[0] - bb.lo[0], 2) + std::pow(bb.hi[1] - bb.lo[1], 2) + std::pow(bb.hi[2] - bb.lo[2], 2));
+}
+
 /// ShapeInfo JSON and warnings for every shape, in ShapeId order (after computeAllProps).
-void finishShapes(ImportCtx& ctx, json::Writer& w) {
+/// `deferred`: the shapes were only counted (deferProps); their measured fields are zero, and
+/// their warnings come with their measurements (shapeProps).
+void finishShapes(ImportCtx& ctx, json::Writer& w, bool deferred) {
   w.beginArray();
   for (size_t i = 0; i < ctx.recs.size(); ++i) {
     ShapeRec& rec = *ctx.recs[i];
     const Pending& q = ctx.pending[i];
     const std::string& sid = rec.id;
-    if (!q.bboxOk) ctx.warnings.push_back("shape " + sid + " (" + q.name + ") is empty");
-    if (!q.solid && q.faces > 0)
-      ctx.warnings.push_back("shape " + sid + " (" + q.name + ") has faces but no solid; volume reported as 0");
-    else if (q.faces == 0)
-      ctx.warnings.push_back("shape " + sid + " (" + q.name +
-                             ") has no faces (wireframe or empty); hlr and sweep obstacles skip it, clearance and "
-                             "sweep-as-moving reject it");
-    const Box3& bb = q.bb;
-    const Props& p = q.p;
+    if (!deferred) shapeWarnings(sid, q, ctx.warnings);
     w.beginObject();
     w.key("shapeId").str(sid);
     w.key("name").str(q.name);
-    w.key("bbox").beginObject();
-    w.key("min").beginArray().num(bb.lo[0]).num(bb.lo[1]).num(bb.lo[2]).endArray();
-    w.key("max").beginArray().num(bb.hi[0]).num(bb.hi[1]).num(bb.hi[2]).endArray();
-    w.endObject();
-    w.key("faceCount").integer(q.faces);
-    w.key("edgeCount").integer(q.edges);
-    w.key("volume").num(p.volume);
-    w.key("area").num(p.area);
-    w.key("principalMoments").beginArray().num(p.moments[0]).num(p.moments[1]).num(p.moments[2]).endArray();
-    w.key("centroid").beginArray().num(p.centroid[0]).num(p.centroid[1]).num(p.centroid[2]).endArray();
+    writeMeasured(w, q);
     if (q.hasColor) w.key("color").beginArray().num(q.rgb[0]).num(q.rgb[1]).num(q.rgb[2]).endArray();
     w.endObject();
     rec.faceCount = q.faces;
     rec.edgeCount = q.edges;
     rec.solid = q.solid;
-    rec.volume = p.volume;
-    rec.diag = std::sqrt(std::pow(bb.hi[0] - bb.lo[0], 2) + std::pow(bb.hi[1] - bb.lo[1], 2) + std::pow(bb.hi[2] - bb.lo[2], 2));
+    rec.volume = q.p.volume;
+    rec.diag = diagOf(q.bb);
   }
   w.endArray();
 }
@@ -508,6 +524,8 @@ std::string listRepr(const std::set<std::string>& s) {
 }  // namespace
 
 std::string doImport(const json::Value& req, const uint8_t* bytes, size_t len, json::Writer& timing) {
+  const json::Value* deferV = req.get("deferProps");
+  const bool deferProps = deferV && deferV->kind == json::Value::Kind::Bool && deferV->b;
   const json::Value* fmtV = req.get("format");
   const std::string fmt = fmtV && fmtV->kind == json::Value::Kind::String ? fmtV->s : "";
   if (fmt != "step" && fmt != "iges" && fmt != "brep")
@@ -639,11 +657,19 @@ std::string doImport(const json::Value& req, const uint8_t* bytes, size_t len, j
   }
   const double walkMs = msSince(t2);
   auto t3 = Clock::now();
-  const int threads = propThreads(ctx.recs.size());
-  computeAllProps(ctx, threads);
+  const int threads = deferProps ? 1 : propThreads(ctx.recs.size());
+  if (deferProps)
+    for (size_t i = 0; i < ctx.recs.size(); ++i) {
+      Pending& q = ctx.pending[i];
+      q.faces = countOf(ctx.recs[i]->shape, TopAbs_FACE);
+      q.edges = countOf(ctx.recs[i]->shape, TopAbs_EDGE);
+      q.solid = hasSolid(ctx.recs[i]->shape);
+    }
+  else
+    computeAllProps(ctx, threads);
   const double propsWallMs = msSince(t3);
   json::Writer infos;
-  finishShapes(ctx, infos);
+  finishShapes(ctx, infos, deferProps);
   const double treeMs = msSince(t2);
   double countMs = 0, bboxMs = 0, propsMs = 0;
   for (const auto& q : ctx.pending) countMs += q.countMs, bboxMs += q.bboxMs, propsMs += q.propsMs;
@@ -666,6 +692,7 @@ std::string doImport(const json::Value& req, const uint8_t* bytes, size_t len, j
   w.key("warnings").beginArray();
   for (const auto& x : ctx.warnings) w.str(x);
   w.endArray();
+  if (deferProps) w.key("propsDeferred").boolean(true);
   w.endObject();
   s.importJson = w.out;
   timing.key("readMs").num(readMs).key("transferMs").num(transferMs).key("treeAndInfoMs").num(treeMs)
@@ -674,7 +701,40 @@ std::string doImport(const json::Value& req, const uint8_t* bytes, size_t len, j
   // properties (wall, on `propThreads` threads), and their summed thread time by kind.
   timing.key("walkMs").num(walkMs).key("nameColorMs").num(ctx.nameColorMs).key("propsWallMs").num(propsWallMs)
       .key("propThreads").integer(threads).key("countCpuMs").num(countMs).key("bboxCpuMs").num(bboxMs)
-      .key("massCpuMs").num(propsMs);
+      .key("massCpuMs").num(propsMs).key("deferProps").boolean(deferProps);
+  return std::move(w.out);
+}
+
+std::string doShapeProps(const json::Value& req, json::Writer& timing) {
+  const json::Value* list = req.get("shapes");
+  if (!list || list->kind != json::Value::Kind::Array) throw KernelError("bad-request", "shapeProps.shapes must be an array");
+  Session& s = session();
+  auto t0 = Clock::now();
+  json::Writer w;
+  w.beginObject().key("type").str("shapeProps:ok").key("shapes").beginArray();
+  for (const auto& e : list->a) {
+    const json::Value* id = e.get("shapeId");
+    const json::Value* nm = e.get("name");
+    if (!id || id->kind != json::Value::Kind::String) throw KernelError("bad-request", "shapeProps entries need a shapeId");
+    auto it = s.byId.find(id->s);
+    if (it == s.byId.end()) throw KernelError("bad-request", "unknown shape id " + repr(id->s));
+    ShapeRec& rec = *it->second;
+    Pending q;
+    q.name = nm && nm->kind == json::Value::Kind::String ? nm->s : "";
+    computeProps(rec, q);
+    std::vector<std::string> warns;
+    shapeWarnings(rec.id, q, warns);
+    w.beginObject();
+    w.key("shapeId").str(rec.id);
+    writeMeasured(w, q);
+    w.key("solid").boolean(q.solid).key("diag").num(diagOf(q.bb));
+    w.key("warnings").beginArray();
+    for (const auto& x : warns) w.str(x);
+    w.endArray();
+    w.endObject();
+  }
+  w.endArray().endObject();
+  timing.key("propsMs").num(msSince(t0)).key("shapes").integer((long long)list->a.size());
   return std::move(w.out);
 }
 

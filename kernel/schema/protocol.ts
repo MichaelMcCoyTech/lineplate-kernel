@@ -71,6 +71,14 @@ export interface ImportRequest {
   format: CadFormat;
   /** The file's bytes. Never leaves the machine in local mode. */
   bytes: Uint8Array;
+  /**
+   * Leave each shape's measurements (bounding box, volume, area, moments, centroid) for later:
+   * the answer's shapes carry only their names, colours and counts, with zeros for the rest, and
+   * no per-shape warnings (`propsDeferred`). Each shape is then measured by `shapeProps`, in any
+   * kernel holding it (the studio's worker pool, from the import cache blob), and the caller
+   * completes the result. Since kernel 1.5; an older kernel ignores it and measures as usual.
+   */
+  deferProps?: boolean;
 }
 
 export interface AssemblyNode {
@@ -115,6 +123,8 @@ export interface ImportResult {
   shapes: ShapeInfo[];
   /** Non-fatal problems: unreadable entities, missing colours, healed faces. */
   warnings: string[];
+  /** Set when the request asked for deferProps: the shapes' measurements are zero, to be filled from shapeProps. */
+  propsDeferred?: true;
 }
 
 // ---------------------------------------------------------------- mesh (viewer, previews, fallback HLR)
@@ -311,6 +321,39 @@ export interface LoadShapesResult {
   held: number;
 }
 
+// ---------------------------------------------------------------- shapeProps (deferred measurements)
+
+/**
+ * Measures shapes the kernel holds (imported, restored or loaded with loadShapes) exactly as
+ * an import measures them: the same bounding box, counts and mass properties, bit for bit, and
+ * the per-shape warnings the import would give, worded with the given name. Since kernel 1.5.
+ */
+export interface ShapePropsRequest {
+  type: "shapeProps";
+  shapes: { shapeId: ShapeId; name: string }[];
+}
+
+export interface ShapeProps {
+  shapeId: ShapeId;
+  bbox: BBox;
+  faceCount: number;
+  edgeCount: number;
+  volume: number;
+  area: number;
+  principalMoments: Vec3;
+  centroid: Vec3;
+  solid: boolean;
+  /** Diagonal of the bounding box, mm, as the import cache header keeps it. */
+  diag: number;
+  /** The import's warnings for this shape, in order (it is empty, or has no solid, or no faces). */
+  warnings: string[];
+}
+
+export interface ShapePropsResult {
+  type: "shapeProps:ok";
+  shapes: ShapeProps[];
+}
+
 // ---------------------------------------------------------------- import cache (never import twice)
 /*
  * A large STEP import takes minutes (spikes/perf-large/RESULT.md), so a file is imported
@@ -437,7 +480,8 @@ export type KernelRequest =
   | LoadShapesRequest
   | ImportCacheRequest
   | LoadCacheRequest
-  | StlToStepRequest;
+  | StlToStepRequest
+  | ShapePropsRequest;
 export type KernelResult =
   | ImportResult
   | MeshResult
@@ -448,7 +492,8 @@ export type KernelResult =
   | LoadShapesResult
   | ImportCacheResult
   | LoadCacheResult
-  | StlToStepResult;
+  | StlToStepResult
+  | ShapePropsResult;
 
 export interface KernelError {
   type: "error";

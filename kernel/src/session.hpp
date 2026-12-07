@@ -140,6 +140,8 @@ std::string base64Decode(const std::string& b64);
 
 // Request handlers (one per protocol request type).
 std::string doImport(const json::Value& req, const uint8_t* bytes, size_t len, json::Writer& timing);
+/// Measures loaded shapes exactly as an import does (an import with deferProps leaves it for later).
+std::string doShapeProps(const json::Value& req, json::Writer& timing);
 std::string doMesh(const json::Value& req, json::Writer& timing);
 std::string doHlr(const json::Value& req, json::Writer& timing);
 std::string doClearance(const json::Value& req, json::Writer& timing);
