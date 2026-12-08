@@ -330,7 +330,14 @@ export interface LoadShapesResult {
  */
 export interface ShapePropsRequest {
   type: "shapeProps";
-  shapes: { shapeId: ShapeId; name: string }[];
+  /**
+   * `skipBox` (kernel 1.6): leave the shape's optimal bounding box to shapeBoxPart, for a shape
+   * whose box alone takes seconds. The answer then has `boxSkipped`, a zero bbox and diag, and no
+   * "is empty" warning: the caller fills all three from the parts (pipeline/large/props-pool.ts).
+   * Ignored for a shape measured from its mesh, whose box is cheap; its answer has no `boxSkipped`.
+   * Kernels before 1.6 ignore it.
+   */
+  shapes: { shapeId: ShapeId; name: string; skipBox?: boolean }[];
 }
 
 export interface ShapeProps {
@@ -347,11 +354,38 @@ export interface ShapeProps {
   diag: number;
   /** The import's warnings for this shape, in order (it is empty, or has no solid, or no faces). */
   warnings: string[];
+  /** Set when the request's skipBox left the box out (kernel 1.6). */
+  boxSkipped?: true;
 }
 
 export interface ShapePropsResult {
   type: "shapeProps:ok";
   shapes: ShapeProps[];
+}
+
+/**
+ * One part of a shape's optimal bounding box (kernel 1.6), so one heavy shape's box can be made by
+ * several kernels at once. The faces are shared out among `parts` by a rule every kernel follows
+ * the same way (part 0 also takes the edges outside faces and the vertices outside edges); the
+ * min and max of all `parts` boxes is the box shapeProps gives, bit for bit. A part with nothing
+ * in it, or nothing with extent, answers null; if every part does, the shape is empty.
+ */
+export interface ShapeBoxPartRequest {
+  type: "shapeBoxPart";
+  /** 1 <= parts <= 64, 0 <= part < parts. */
+  shapes: { shapeId: ShapeId; part: number; parts: number }[];
+}
+
+export interface ShapeBoxPart {
+  shapeId: ShapeId;
+  part: number;
+  parts: number;
+  bbox: BBox | null;
+}
+
+export interface ShapeBoxPartResult {
+  type: "shapeBoxPart:ok";
+  boxes: ShapeBoxPart[];
 }
 
 // ---------------------------------------------------------------- import cache (never import twice)
@@ -481,7 +515,8 @@ export type KernelRequest =
   | ImportCacheRequest
   | LoadCacheRequest
   | StlToStepRequest
-  | ShapePropsRequest;
+  | ShapePropsRequest
+  | ShapeBoxPartRequest;
 export type KernelResult =
   | ImportResult
   | MeshResult
@@ -493,7 +528,8 @@ export type KernelResult =
   | ImportCacheResult
   | LoadCacheResult
   | StlToStepResult
-  | ShapePropsResult;
+  | ShapePropsResult
+  | ShapeBoxPartResult;
 
 export interface KernelError {
   type: "error";

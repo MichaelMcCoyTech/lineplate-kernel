@@ -23,3 +23,13 @@ target_link_libraries(bintools-repro PRIVATE TKTopAlgo TKGeomAlgo TKBRep TKGeomB
 add_executable(shapefix-repro shapefix-repro.cpp)
 target_include_directories(shapefix-repro PRIVATE ${OpenCASCADE_INCLUDE_DIR})
 target_link_libraries(shapefix-repro PRIVATE TKShHealing TKTopAlgo TKGeomAlgo TKBRep TKGeomBase TKG3d TKG2d TKMath TKernel pthread dl)
+
+# Go/no-go for deferring STEP shape fixing (fix-split.cpp): OCCT only.
+add_executable(fix-split fix-split.cpp)
+target_include_directories(fix-split PRIVATE ${OpenCASCADE_INCLUDE_DIR})
+target_link_libraries(fix-split PRIVATE TKDESTEP TKXCAF TKXSBase TKDE TKLCAF TKCAF TKCDF TKShHealing TKTopAlgo TKGeomAlgo TKBRep TKGeomBase TKG3d TKG2d TKMath TKernel pthread dl)
+
+# Where one part's measurements spend their time (props-diag.cpp): OCCT only.
+add_executable(props-diag props-diag.cpp)
+target_include_directories(props-diag PRIVATE ${OpenCASCADE_INCLUDE_DIR})
+target_link_libraries(props-diag PRIVATE TKDESTEP TKXCAF TKXSBase TKDE TKLCAF TKCAF TKCDF TKMesh TKShHealing TKTopAlgo TKGeomAlgo TKBRep TKGeomBase TKG3d TKG2d TKMath TKernel pthread dl)

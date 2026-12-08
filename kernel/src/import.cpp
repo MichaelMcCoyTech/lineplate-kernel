@@ -40,6 +40,7 @@
 #include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
 #include <TopoDS.hxx>
+#include <TopoDS_Compound.hxx>
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Iterator.hxx>
 #include <TopTools_ShapeMapHasher.hxx>
@@ -166,6 +167,8 @@ struct Pending {
   // Computed by computeProps():
   int faces = 0, edges = 0;
   bool bboxOk = false, solid = false;
+  /// The optimal box was left to shapeBoxPart (shapeProps skipBox): bb is zero and bboxOk unknown.
+  bool boxSkipped = false;
   Box3 bb{{0, 0, 0}, {0, 0, 0}};
   Props p;
   double countMs = 0, bboxMs = 0, propsMs = 0;
@@ -208,14 +211,65 @@ bool meshForProps(ShapeRec& rec) {
   return true;
 }
 
-void computeProps(ShapeRec& rec, Pending& q) {
+/// What a face's optimal box roughly costs: its B-spline knot spans (the box samples each), else 1.
+/// Only balances the parts of shapeBoxPart; the box is the same however the faces are shared out.
+static long long faceBoxWeight(const TopoDS_Face& f) {
+  BRepAdaptor_Surface a(f, false);
+  if (a.GetType() != GeomAbs_BSplineSurface) return 1;
+  return 1 + (long long)std::max(1, a.NbUKnots() - 1) * std::max(1, a.NbVKnots() - 1);
+}
+
+/// Part `part` of `parts` of a shape's optimal box (BRepBndLib::AddOptimal without triangulation or
+/// tolerances, as bboxOf). AddOptimal makes each face's box on its own and takes their min and max,
+/// then adds the edges outside faces and the vertices outside edges, so the box of every face in a
+/// part, and of those edges and vertices in part 0, gives the whole box when the parts' boxes are
+/// combined by min and max: bit for bit, in any order. The faces are dealt out heaviest first to the
+/// lightest part (faceBoxWeight), the same way in every kernel. False if the part's box is void.
+bool boxPart(const TopoDS_Shape& shape, int part, int parts, Box3& out) {
+  std::vector<TopoDS_Face> faces;
+  std::vector<long long> weight;
+  for (TopExp_Explorer ex(shape, TopAbs_FACE); ex.More(); ex.Next()) {
+    faces.push_back(TopoDS::Face(ex.Current()));
+    weight.push_back(faceBoxWeight(faces.back()));
+  }
+  std::vector<size_t> order(faces.size());
+  for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return weight[a] > weight[b]; });
+  std::vector<long long> load((size_t)parts, 0);
+  Bnd_Box box;
+  for (size_t i : order) {
+    size_t best = 0;
+    for (size_t k = 1; k < load.size(); ++k)
+      if (load[k] < load[best]) best = k;
+    load[best] += weight[i];
+    if ((int)best == part) BRepBndLib::AddOptimal(faces[i], box, false, false);
+  }
+  if (part == 0) {
+    BRep_Builder b;
+    TopoDS_Compound rest;
+    b.MakeCompound(rest);
+    bool any = false;
+    for (TopExp_Explorer ex(shape, TopAbs_EDGE, TopAbs_FACE); ex.More(); ex.Next(), any = true) b.Add(rest, ex.Current());
+    for (TopExp_Explorer ex(shape, TopAbs_VERTEX, TopAbs_EDGE); ex.More(); ex.Next(), any = true) b.Add(rest, ex.Current());
+    if (any) BRepBndLib::AddOptimal(rest, box, false, false);
+  }
+  if (box.IsVoid()) return false;
+  box.Get(out.lo[0], out.lo[1], out.lo[2], out.hi[0], out.hi[1], out.hi[2]);
+  return true;
+}
+
+void computeProps(ShapeRec& rec, Pending& q, bool skipBox = false) {
   auto t0 = Clock::now();
   q.faces = countOf(rec.shape, TopAbs_FACE);
   q.edges = countOf(rec.shape, TopAbs_EDGE);
   q.solid = hasSolid(rec.shape);
   auto t1 = Clock::now();
   const bool fromMesh = q.faces > 0 && freeformHeavy(rec.shape) && meshForProps(rec);
-  if (fromMesh) {
+  if (!fromMesh && skipBox) {
+    // Measured in parts by shapeBoxPart; the "is empty" warning comes with the parts' union.
+    q.boxSkipped = true;
+    q.bboxOk = true;
+  } else if (fromMesh) {
     // The mesh's own box, without the faces' tolerances added to it.
     Bnd_Box box;
     BRepBndLib::AddClose(rec.shape, box);
@@ -224,7 +278,7 @@ void computeProps(ShapeRec& rec, Pending& q) {
   } else {
     q.bboxOk = bboxOf(rec.shape, true, q.bb);
   }
-  if (!q.bboxOk) q.bb = Box3{{0, 0, 0}, {0, 0, 0}};
+  if (!q.bboxOk || q.boxSkipped) q.bb = Box3{{0, 0, 0}, {0, 0, 0}};
   auto t2 = Clock::now();
   q.p = shapeProps(rec.shape, fromMesh);
   q.countMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -719,9 +773,10 @@ std::string doShapeProps(const json::Value& req, json::Writer& timing) {
     auto it = s.byId.find(id->s);
     if (it == s.byId.end()) throw KernelError("bad-request", "unknown shape id " + repr(id->s));
     ShapeRec& rec = *it->second;
+    const json::Value* sk = e.get("skipBox");
     Pending q;
     q.name = nm && nm->kind == json::Value::Kind::String ? nm->s : "";
-    computeProps(rec, q);
+    computeProps(rec, q, sk && sk->kind == json::Value::Kind::Bool && sk->b);
     std::vector<std::string> warns;
     shapeWarnings(rec.id, q, warns);
     w.beginObject();
@@ -731,10 +786,48 @@ std::string doShapeProps(const json::Value& req, json::Writer& timing) {
     w.key("warnings").beginArray();
     for (const auto& x : warns) w.str(x);
     w.endArray();
+    if (q.boxSkipped) w.key("boxSkipped").boolean(true);
     w.endObject();
   }
   w.endArray().endObject();
   timing.key("propsMs").num(msSince(t0)).key("shapes").integer((long long)list->a.size());
+  return std::move(w.out);
+}
+
+std::string doShapeBoxPart(const json::Value& req, json::Writer& timing) {
+  const json::Value* list = req.get("shapes");
+  if (!list || list->kind != json::Value::Kind::Array) throw KernelError("bad-request", "shapeBoxPart.shapes must be an array");
+  Session& s = session();
+  auto t0 = Clock::now();
+  json::Writer w;
+  w.beginObject().key("type").str("shapeBoxPart:ok").key("boxes").beginArray();
+  for (const auto& e : list->a) {
+    const json::Value* id = e.get("shapeId");
+    const json::Value* pt = e.get("part");
+    const json::Value* pn = e.get("parts");
+    if (!id || id->kind != json::Value::Kind::String) throw KernelError("bad-request", "shapeBoxPart entries need a shapeId");
+    if (!pt || pt->kind != json::Value::Kind::Number || !pn || pn->kind != json::Value::Kind::Number)
+      throw KernelError("bad-request", "shapeBoxPart entries need part and parts");
+    const int parts = (int)pn->n, part = (int)pt->n;
+    if (parts != pn->n || part != pt->n || parts < 1 || parts > 64 || part < 0 || part >= parts)
+      throw KernelError("bad-request", "shapeBoxPart needs 1 <= parts <= 64 and 0 <= part < parts");
+    auto it = s.byId.find(id->s);
+    if (it == s.byId.end()) throw KernelError("bad-request", "unknown shape id " + repr(id->s));
+    Box3 bb{{0, 0, 0}, {0, 0, 0}};
+    const bool ok = boxPart(it->second->shape, part, parts, bb);
+    w.beginObject().key("shapeId").str(id->s).key("part").integer(part).key("parts").integer(parts).key("bbox");
+    if (ok) {
+      w.beginObject();
+      w.key("min").beginArray().num(bb.lo[0]).num(bb.lo[1]).num(bb.lo[2]).endArray();
+      w.key("max").beginArray().num(bb.hi[0]).num(bb.hi[1]).num(bb.hi[2]).endArray();
+      w.endObject();
+    } else {
+      w.raw("null");
+    }
+    w.endObject();
+  }
+  w.endArray().endObject();
+  timing.key("boxMs").num(msSince(t0)).key("shapes").integer((long long)list->a.size());
   return std::move(w.out);
 }
 
