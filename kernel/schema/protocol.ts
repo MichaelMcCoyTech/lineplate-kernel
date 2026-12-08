@@ -210,6 +210,17 @@ export interface HlrRequest {
    * kernel that ignores this loads whole instances.
    */
   instanceFaces?: Record<InstanceId, number[]>;
+  /**
+   * Optional (kernel "section 1" and later, in version(); not in the reference kernel): a
+   * section view. Each instance in `instanceIds` is cut by the plane through `origin` with
+   * normal `normal`, keeping the side behind it (dot(p - origin, normal) <= 0), before HLR.
+   * Instances not listed are drawn as they are: the pipeline lists the parts the plane passes
+   * through and leaves out the parts wholly on the removed side. Needs algorithm "exact", an
+   * orthographic view and view.viewDirection equal to `normal` (the view looks straight at the
+   * cut from the removed side, so nothing left can hide a cut face). A listed instance must be
+   * loaded whole (not by instanceFaces). The answer then has `sectionEdges` and `sectionFailed`.
+   */
+  section?: { origin: Vec3; normal: Vec3; instanceIds: InstanceId[] };
 }
 
 export type EdgeClass =
@@ -246,6 +257,17 @@ export interface HlrEdge {
 export interface HlrResult {
   type: "hlr:ok";
   edges: HlrEdge[];
+  /**
+   * With `section`: the boundaries of the cut faces (the faces the plane made), per instance,
+   * in view coordinates, for the pipeline to hatch. Their lines are also among `edges`.
+   */
+  sectionEdges?: { instanceId: InstanceId; curve: Curve2D }[];
+  /**
+   * With `section`: listed instances with no cut faces. "not-solid": a shell, trimmed by the
+   * plane but with no inside to hatch; "cut-failed": the boolean failed and the instance is
+   * drawn uncut; "empty": nothing to cut.
+   */
+  sectionFailed?: { instanceId: InstanceId; reason: "not-solid" | "cut-failed" | "empty" }[];
   /** Wall-clock milliseconds, split so performance work knows where time goes. */
   timing: { setupMs: number; hlrMs: number; extractMs: number };
 }

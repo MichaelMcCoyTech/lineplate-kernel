@@ -2,11 +2,18 @@
 // the B-rep) or polygonal (HLRBRep_PolyAlgo on meshes), orthographic or perspective, with
 // optional targets and per-target occluders. Behaviour matches the reference kernel's
 // do_hlr (kernel/reference/refkernel.py): the same runs, the same edge order, the same curves.
+// `section` (a cut plane, protocol.ts) is ours alone: the reference kernel has no equivalent.
 // SPDX-License-Identifier: LGPL-2.1-only
 #include "curves.hpp"
 #include "session.hpp"
 
 #include <BRepAdaptor_Curve.hxx>
+#include <BRepAdaptor_Surface.hxx>
+#include <BRepAlgoAPI_Cut.hxx>
+#include <gp_Pln.hxx>
+#include <BRepBuilderAPI_Transform.hxx>
+#include <BRepPrimAPI_MakeBox.hxx>
+#include <TopTools_ListOfShape.hxx>
 #include <HLRAlgo_Projector.hxx>
 #include <HLRBRep_Algo.hxx>
 #include <HLRBRep_HLRToShape.hxx>
@@ -142,6 +149,93 @@ std::string doHlr(const json::Value& req, json::Writer& timing) {
       }
       pl.shape = c.Moved(TopLoc_Location(pl.trsf));
       pl.partial = n;
+    }
+  }
+  // section (protocol.ts HlrRequest.section, not in the reference kernel): each listed instance
+  // is cut by the plane, keeping the side behind it (dot(p - origin, normal) <= 0), before HLR.
+  // The view must look straight at the plane from the removed side (viewDirection == normal,
+  // orthographic), so nothing that remains can hide a cut face. The cut faces' boundaries are
+  // answered beside the edges, for the pipeline to hatch. The tool is a finite box sized from
+  // the instance, not a half-space: infinite operands are a weak spot of OCCT booleans.
+  struct SectionOut {
+    std::string instanceId;
+    std::vector<TopoDS_Face> caps;
+  };
+  std::vector<SectionOut> sectionOut;
+  std::vector<std::pair<std::string, std::string>> sectionFailed;  // instance, reason
+  const json::Value* secV = req.get("section");
+  if (secV) {
+    if (secV->kind != json::Value::Kind::Object) throw bad("hlr.section must be an object");
+    if (algorithm != "exact") throw bad("hlr.section needs algorithm exact");
+    const V o = vec3(secV->get("origin"), "section.origin");
+    const V nrm = unit(vec3(secV->get("normal"), "section.normal"), "section.normal");
+    const json::Value* view = req.get("view");
+    const json::Value* pk = view->get("projection");
+    if (pk && !(pk->kind == json::Value::Kind::String && pk->s == "orthographic")) throw bad("hlr.section needs an orthographic view");
+    const V d = unit(vec3(view->get("viewDirection"), "view.viewDirection"), "view.viewDirection");
+    if (dot(d, nrm) < 1 - 1e-9) throw bad("hlr.section: view.viewDirection must equal section.normal (the view looks at the cut from the removed side)");
+    const json::Value* ids = secV->get("instanceIds");
+    if (!ids || ids->kind != json::Value::Kind::Array) throw bad("section.instanceIds must be an array");
+    const gp_Dir zn(nrm[0], nrm[1], nrm[2]);
+    const gp_Ax2 frame(gp_Pnt(o[0], o[1], o[2]), zn);
+    std::set<std::string> seenIds;
+    for (const auto& x : ids->a) {
+      if (x.kind != json::Value::Kind::String || !index.count(x.s)) throw bad("section.instanceIds must name instances in the request");
+      if (!seenIds.insert(x.s).second) continue;
+      Placed& pl = placed[index.at(x.s)];
+      if (pl.partial >= 0) throw bad("section: instance " + repr(x.s) + " is loaded by instanceFaces; a cut instance must be loaded whole");
+      int solids = 0;
+      for (TopExp_Explorer ex(pl.shape, TopAbs_SOLID); ex.More(); ex.Next()) ++solids;
+      Box3 b;
+      if (!bboxOf(pl.shape, false, b)) {
+        sectionFailed.push_back({x.s, "empty"});
+        continue;
+      }
+      // Half-extent: the box must hold every point of the instance on the removed side.
+      double r = 0;
+      for (int i : {0, 1})
+        for (int j : {0, 1})
+          for (int k : {0, 1}) {
+            const V c{(i ? b.hi : b.lo)[0] - o[0], (j ? b.hi : b.lo)[1] - o[1], (k ? b.hi : b.lo)[2] - o[2]};
+            r = std::max(r, std::sqrt(dot(c, c)));
+          }
+      r = r * 1.1 + 1.0;
+      const gp_Ax2 corner(frame.Location().Translated(-r * gp_Vec(frame.XDirection()) - r * gp_Vec(frame.YDirection())), zn, frame.XDirection());
+      BRepPrimAPI_MakeBox mk(corner, 2 * r, 2 * r, r);
+      mk.Build();
+      if (!mk.IsDone()) {
+        sectionFailed.push_back({x.s, "cut-failed"});
+        continue;
+      }
+      BRepAlgoAPI_Cut cut(pl.shape, mk.Shape());
+      if (!cut.IsDone() || cut.HasErrors() || cut.Shape().IsNull()) {
+        sectionFailed.push_back({x.s, "cut-failed"});
+        continue;
+      }
+      pl.shape = cut.Shape();
+      // A shell (no solid) is trimmed like a solid but has no inside, so it has no cut faces:
+      // it is drawn trimmed and named, never hatched.
+      if (solids == 0) {
+        sectionFailed.push_back({x.s, "not-solid"});
+        continue;
+      }
+      // The cut faces: faces of the result that are new (not faces of the instance) and lie in
+      // the plane. (The boolean's history of the box face is not reliable across located shapes.)
+      SectionOut so{x.s, {}};
+      NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> before;
+      TopExp::MapShapes(placed[index.at(x.s)].rec->shape, TopAbs_FACE, before);
+      const double tol = std::max(1e-6, r * 1e-9);
+      for (TopExp_Explorer ex(cut.Shape(), TopAbs_FACE); ex.More(); ex.Next()) {
+        const TopoDS_Face f = TopoDS::Face(ex.Current());
+        if (before.Contains(f.Located(TopLoc_Location()))) continue;
+        BRepAdaptor_Surface sf(f, false);
+        if (sf.GetType() != GeomAbs_Plane) continue;
+        const gp_Pln pln = sf.Plane();
+        if (!pln.Axis().Direction().IsParallel(zn, 1e-9)) continue;
+        if (std::abs(pln.Distance(frame.Location())) > tol) continue;
+        so.caps.push_back(f);
+      }
+      sectionOut.push_back(std::move(so));
     }
   }
   std::vector<std::string> targets;
@@ -380,6 +474,27 @@ std::string doHlr(const json::Value& req, json::Writer& timing) {
     extractMs += std::chrono::duration<double, std::milli>(t4 - t3).count();
   }
   w.endArray();
+  if (secV) {
+    // Cut faces' boundaries in view coordinates: orthographic, so the projector's
+    // transformation puts them in the plane HLR output lies in.
+    gp_Trsf toView = projector.Transformation();
+    w.key("sectionEdges").beginArray();
+    for (const auto& so : sectionOut)
+      for (const auto& f : so.caps)
+        for (TopExp_Explorer ex(f, TopAbs_EDGE); ex.More(); ex.Next()) {
+          BRepBuilderAPI_Transform tr(ex.Current(), toView, true);
+          if (!tr.IsDone()) continue;
+          Curve2D c;
+          if (!emitter.emit(TopoDS::Edge(tr.Shape()), c)) continue;
+          w.beginObject().key("instanceId").str(so.instanceId).key("curve");
+          c.write(w);
+          w.endObject();
+        }
+    w.endArray();
+    w.key("sectionFailed").beginArray();
+    for (const auto& [iid, why] : sectionFailed) w.beginObject().key("instanceId").str(iid).key("reason").str(why).endObject();
+    w.endArray();
+  }
   w.key("timing").beginObject().key("setupMs").num(setupMs).key("hlrMs").num(hlrMs).key("extractMs").num(extractMs).endObject();
   w.endObject();
   timing.key("setupMs").num(setupMs).key("hlrMs").num(hlrMs).key("extractMs").num(extractMs).key("edges").integer(nEdges)

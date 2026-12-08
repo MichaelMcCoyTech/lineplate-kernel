@@ -182,13 +182,15 @@ const std::string& lastTiming() { return g_lastTiming; }
 // namedSolids), so an r3 cache of such a file holds the wrong tree.
 // "hlr rN" changes whenever exact HLR of the same shapes could answer differently (r2: OCCT
 // patches 0002/0003, the outline walk), for caches of HLR results keyed by this string.
+// "section N": the hlr request takes `section` (a cut plane); a kernel without it would draw an
+// uncut view, so the pipeline checks for it before asking for a section view.
 std::string version() {
 #ifdef __EMSCRIPTEN__
   const char* build = "wasm";
 #else
   const char* build = "native";
 #endif
-  return std::string("cadoc-kernel 1 (protocol v1; import r4") + (kExactBrep ? "" : ", inexact cache") + "; hlr r2; " + build +
+  return std::string("cadoc-kernel 1 (protocol v1; import r4") + (kExactBrep ? "" : ", inexact cache") + "; hlr r2; section 1; " + build +
          "); OCCT " + OCC_VERSION_COMPLETE;
 }
 
